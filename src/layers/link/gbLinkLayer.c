@@ -1,3 +1,11 @@
+#if __has_include("hardware/structs/io_bank0.h")
+#include "hardware/structs/io_bank0.h"
+#define GS_IO_BANK io_bank0_hw
+#else
+#include "hardware/structs/iobank0.h"
+#define GS_IO_BANK iobank0_hw
+#endif
+#include <stddef.h>
 #include "gbLinkLayer.h"
 
 #include "hardware/pio.h"
@@ -30,6 +38,26 @@ static const struct pio_program gb_spi_program = {
     .length = 3,
     .origin = -1,
 };
+
+// Opt-in GameShark V6 active-only PIO: 9 cycles per bit at 8192 Hz.
+// Four samples per bit: TX GPIO pad tap, early RX, mid RX, late RX.
+// IMPORTANT: 3+13+15=31 instructions already occupy PIO0 in stock v3.0.0;
+// this six-instruction program must REPLACE, never coexist with, those programs.
+static const uint16_t gs_active_program_instructions[] = {
+    0x6021, // out x,1    side 0     (physical SCK high)
+    0xa101, // mov pins,x side 0 [1] (data setup)
+    0x4002, // in pins,2  side 0     (GP1 RX, GP2 TX pad)
+    0xb142, // mov y,y    side 1 [1] (physical SCK low)
+    0x5001, // in pins,1  side 1     (mid RX)
+    0x4101, // in pins,1  side 0 [1] (late RX, SCK high)
+};
+static const struct pio_program gs_active_program = {
+    .instructions = gs_active_program_instructions,
+    .length = 6,
+    .origin = -1,
+};
+_Static_assert(3 + 13 + 15 <= 32, "Stock GB PIO instruction budget");
+
 
 // --- GB passive PIO Program: the Game Boy clocks (pio_firmware/gb/gb_link_passive.pio) ---
 static const uint16_t gb_passive_program_instructions[] = {
@@ -101,6 +129,17 @@ static uint g_gb_sm = 0;
 static bool g_gb_initialized = false;
 
 static pio_sm_config g_spi_config;
+static pio_sm_config g_gs_config;
+static uint g_gs_offset = 0;
+static bool g_gs_profile_active = false;
+// Read-only capture. Invalidated on every profile switch or new session.
+static volatile uint8_t g_gs_capture_valid = 0;
+static volatile uint8_t g_gs_tx = 0;
+static volatile uint8_t g_gs_txpin = 0;
+static volatile uint8_t g_gs_early = 0;
+static volatile uint8_t g_gs_mid = 0;
+static volatile uint8_t g_gs_late = 0;
+static volatile uint32_t g_gs_last_us = 0;
 static uint g_spi_offset = 0;
 static pio_sm_config g_passive_config;
 static uint g_passive_offset = 0;
@@ -128,7 +167,13 @@ static void start_spi(void)
     // before it is driven: taking SCK over from the Game Boy is then not a clock edge.
     pio_gpio_init(g_gb_pio, PIN_SOUT);
     pio_gpio_init(g_gb_pio, PIN_SIN);
+    // Phase109: release the existing driver before remux clears inversion.
+    gpio_set_oeover(PIN_SCK, GPIO_OVERRIDE_LOW);
+    pio_sm_set_consecutive_pindirs(g_gb_pio, g_gb_sm, PIN_SCK, 1, false);
     pio_gpio_init(g_gb_pio, PIN_SCK);
+    // Remux clears overrides. PIO direction is already input; gate again
+    // while the idle latch, inversion and state-machine configuration settle.
+    gpio_set_oeover(PIN_SCK, GPIO_OVERRIDE_LOW);
 
     // CPOL=1: invert SCK output so idle state is HIGH
     gpio_set_outover(PIN_SCK, GPIO_OVERRIDE_INVERT);
@@ -146,8 +191,12 @@ static void start_spi(void)
     // Bypass input synchronizer for lower latency on MISO
     hw_set_bits(&g_gb_pio->input_sync_bypass, 1u << PIN_SIN);
 
-    pio_sm_init(g_gb_pio, g_gb_sm, g_spi_offset, &g_spi_config);
+    pio_sm_init(g_gb_pio, g_gb_sm,
+        g_gs_profile_active ? g_gs_offset : g_spi_offset,
+        g_gs_profile_active ? &g_gs_config : &g_spi_config);
     pio_sm_set_enabled(g_gb_pio, g_gb_sm, true);
+    // Both active programs stall on an empty TX FIFO with idle side-set 0.
+    gpio_set_oeover(PIN_SCK, GPIO_OVERRIDE_NORMAL);
 }
 
 // The pull-up holds SCK high once it is let go, and the override only changes after that, so
@@ -328,6 +377,12 @@ void gb_link_init(void)
 
     sm_config_set_wrap(&c, g_spi_offset, g_spi_offset + 2);
     g_spi_config = c;
+    // The GameShark PIO program is loaded alone at offset 0 on demand.
+    pio_sm_config gs = c;
+    sm_config_set_in_shift(&gs, false, true, 32);
+    sm_config_set_clkdiv(&gs, (float)clock_get_hz(clk_sys) / (9.0f * 8192.0f));
+    sm_config_set_wrap(&gs, 0, 5); // Rebased to actual PIO loader offset on selection.
+    g_gs_config = gs;
 
     // The passive program: SCK in, SIN in, SOUT out, MSB first, no autopush/autopull.
     g_passive_offset = pio_add_program(g_gb_pio, &gb_passive_program);
@@ -350,6 +405,9 @@ void gb_link_init(void)
         / ((uint64_t)GB_PASSIVE_CLKDIV * GB_HYBRID_CYCLES_PER_PASS * 1000000u));
 
     g_mode = GB_MODE_ACTIVE;
+    g_gs_profile_active = false; // Always boot/enter GB in STOCK profile.
+    g_gs_capture_valid = 0;
+    g_gs_last_us = 0;
     start_spi();
 
     g_gb_initialized = true;
@@ -361,11 +419,14 @@ void gb_link_deinit(void)
 
     stop_sm();
     g_mode = GB_MODE_ACTIVE;
+    g_gs_profile_active = false;
+    g_gs_capture_valid = 0;
+    g_gs_last_us = 0;
     pio_clear_instruction_memory(g_gb_pio);
 
     // Restore SCK output override to normal (was set to INVERT for CPOL=1).
     // Without this, GBA PIO link programs see inverted SCK after GB mode.
-    gpio_set_outover(PIN_SCK, GPIO_OVERRIDE_NORMAL);
+    release_sck(); // Release output before removing inversion.
 
     // Clear input sync bypass (was set for lower MISO latency)
     hw_clear_bits(&g_gb_pio->input_sync_bypass, 1u << PIN_SIN);
@@ -380,13 +441,91 @@ void gb_link_deinit(void)
     g_gb_initialized = false;
 }
 
+// GameShark profile is active-only, USB-command opt-in, never persisted.
+// Call only from the GB module's serialized worker loop, BETWEEN packets.
+// All PIO0 instructions are swapped because stock v3.0.0 has only one slot free.
+// Stock programs are reloaded in their original order when leaving GameShark.
+// Phase108: raw sticky edge flags, not an edge counter. No IRQ enabled.
+static void gs_trace_sample(uint8_t *out, bool baseline)
+{
+    const uint32_t shift = 4u * (PIN_SCK % 8u);
+    const uint32_t edges = (GS_IO_BANK->intr[PIN_SCK / 8u] >> shift) & 12u;
+    const uint32_t status = GS_IO_BANK->io[PIN_SCK].status;
+    const uint32_t ctrl = GS_IO_BANK->io[PIN_SCK].ctrl;
+    out[0] = baseline ? 0 : (uint8_t)edges;
+    for (unsigned i = 0; i < 4; ++i) {
+        out[1+i] = (uint8_t)(status >> (8*i));
+        out[5+i] = (uint8_t)(ctrl >> (8*i));
+    }
+    // W1C only the observed SCK edge flags (both at baseline).
+    GS_IO_BANK->intr[PIN_SCK / 8u] = (baseline ? 12u : edges) << shift;
+}
+static bool gs_select_profile(bool enable, uint8_t *trace)
+{
+    if (!g_gb_initialized || g_mode != GB_MODE_ACTIVE) return false;
+    if (g_gs_profile_active == enable) return trace == NULL;
+    if (trace) gs_trace_sample(trace, true);
+    stop_sm();
+    if (trace) gs_trace_sample(trace + 9, false);
+    pio_clear_instruction_memory(g_gb_pio);
+    if (enable) {
+        g_gs_offset = pio_add_program(g_gb_pio, &gs_active_program);
+        sm_config_set_wrap(&g_gs_config, g_gs_offset, g_gs_offset + 5);
+        g_gs_profile_active = true;
+    } else {
+        g_spi_offset = pio_add_program(g_gb_pio, &gb_spi_program);
+        g_passive_offset = pio_add_program(g_gb_pio, &gb_passive_program);
+        g_hybrid_clock_offset = pio_add_program(g_gb_pio, &gb_hybrid_clock_program);
+        // pico-sdk program loader may allocate from the TOP of instruction
+        // RAM, so rebase all saved wrap ranges to the actual new offsets.
+        sm_config_set_wrap(&g_spi_config, g_spi_offset, g_spi_offset + 2);
+        sm_config_set_wrap(&g_passive_config,
+            g_passive_offset + GB_PASSIVE_WRAP_TARGET,
+            g_passive_offset + GB_PASSIVE_WRAP);
+        sm_config_set_wrap(&g_hybrid_config,
+            g_passive_offset + GB_PASSIVE_WRAP_TARGET,
+            g_passive_offset + GB_PASSIVE_WRAP);
+        g_gs_profile_active = false;
+    }
+    g_gs_capture_valid = 0;
+    g_gs_last_us = 0;
+    if (trace) gs_trace_sample(trace + 18, false);
+    start_spi();
+    if (trace) {
+        gs_trace_sample(trace + 27, false);
+        busy_wait_us(100);
+        gs_trace_sample(trace + 36, false);
+    }
+    return true;
+}
+bool gb_link_set_gameshark_profile(bool enable) { return gs_select_profile(enable, NULL); }
+bool gb_link_trace_gameshark_profile(bool enable, uint8_t *trace)
+{
+    return trace && gs_select_profile(enable, trace);
+}
+
+bool gb_link_gameshark_active(void) { return g_gs_profile_active; }
+uint32_t gb_link_gameshark_clock_hz(void) { return g_gs_profile_active ? 8192u : 0u; }
+uint32_t gb_link_get_last_transfer_us(void) { return g_gs_last_us; }
+void gb_link_get_phase_capture(uint8_t* valid, uint8_t* tx, uint8_t* txpin,
+                               uint8_t* early, uint8_t* mid, uint8_t* late)
+{
+    *valid = g_gs_profile_active ? g_gs_capture_valid : 0;
+    *tx = g_gs_tx; *txpin = g_gs_txpin;
+    *early = g_gs_early; *mid = g_gs_mid; *late = g_gs_late;
+}
+
 void gb_link_transfer(const uint8_t* tx, uint8_t* rx, uint32_t len, uint32_t us_between)
 {
     if (!g_gb_initialized || g_mode != GB_MODE_ACTIVE) return;
 
-    // Process one byte at a time with configurable inter-byte delay
+    // Both profiles use one word per exchanged byte, but GameShark
+    // produces 32 observed bits instead of the stock 8-bit RX value.
+    const bool gameshark = g_gs_profile_active;
+    const uint32_t start_us = time_us_32();
     io_rw_8 *txfifo = (io_rw_8 *)&g_gb_pio->txf[g_gb_sm];
     io_rw_8 *rxfifo = (io_rw_8 *)&g_gb_pio->rxf[g_gb_sm];
+    io_rw_32 *gs_rxfifo = (io_rw_32 *)&g_gb_pio->rxf[g_gb_sm];
 
     for (uint32_t i = 0; i < len; i++) {
         // Full-duplex: write TX byte, read RX byte
@@ -400,7 +539,25 @@ void gb_link_transfer(const uint8_t* tx, uint8_t* rx, uint32_t len, uint32_t us_
                 --tx_remain;
             }
             if (rx_remain && !pio_sm_is_rx_fifo_empty(g_gb_pio, g_gb_sm)) {
-                *dst = *rxfifo;
+                if (gameshark) {
+                    const uint32_t packed = *gs_rxfifo;
+                    uint8_t txpin = 0, early = 0, mid = 0, late = 0;
+                    for (unsigned bit = 0; bit < 8; ++bit) {
+                        txpin = (uint8_t)((txpin << 1) | ((packed >> (31 - 4 * bit)) & 1u));
+                        early = (uint8_t)((early << 1) | ((packed >> (30 - 4 * bit)) & 1u));
+                        mid   = (uint8_t)((mid   << 1) | ((packed >> (29 - 4 * bit)) & 1u));
+                        late  = (uint8_t)((late  << 1) | ((packed >> (28 - 4 * bit)) & 1u));
+                    }
+                    *dst = early;  // Preserve verified V6 receive interpretation.
+                    g_gs_tx = *src;
+                    g_gs_txpin = txpin;
+                    g_gs_early = early;
+                    g_gs_mid = mid;
+                    g_gs_late = late;
+                    g_gs_capture_valid = 1;
+                } else {
+                    *dst = *rxfifo; // EXACT stock read path.
+                }
                 --rx_remain;
             }
         }
@@ -410,6 +567,7 @@ void gb_link_transfer(const uint8_t* tx, uint8_t* rx, uint32_t len, uint32_t us_
             busy_wait_us(us_between);
         }
     }
+    if (gameshark) g_gs_last_us = time_us_32() - start_us;
 }
 
 void gb_link_set_passive_handler(gb_link_passive_handler_t handler)
@@ -419,6 +577,7 @@ void gb_link_set_passive_handler(gb_link_passive_handler_t handler)
 
 void gb_link_set_passive(bool passive, uint8_t first)
 {
+    if (g_gs_profile_active && !gb_link_set_gameshark_profile(false)) return;
     const enum gb_link_mode mode = passive ? GB_MODE_PASSIVE : GB_MODE_ACTIVE;
     if (!g_gb_initialized || mode == g_mode) return;
 
@@ -431,6 +590,7 @@ void gb_link_set_passive(bool passive, uint8_t first)
 void gb_link_restart_passive(uint8_t first)
 {
     if (!g_gb_initialized) return;
+    if (g_gs_profile_active && !gb_link_set_gameshark_profile(false)) return;
 
     stop_sm();
     g_mode = GB_MODE_PASSIVE;
@@ -445,6 +605,7 @@ void gb_link_set_hybrid_handler(gb_link_hybrid_handler_t handler)
 void gb_link_start_hybrid(uint32_t gap_us, bool game_boy_first, uint8_t first)
 {
     if (!g_gb_initialized) return;
+    if (g_gs_profile_active && !gb_link_set_gameshark_profile(false)) return;
 
     stop_sm();
     g_mode = GB_MODE_HYBRID;

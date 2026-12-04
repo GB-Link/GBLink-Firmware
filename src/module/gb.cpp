@@ -315,6 +315,37 @@ void GBModule::handleHostData(const uint8_t* data, size_t count)
 
 void GBModule::handleCommand(const uint8_t* data, size_t count)
 {
+    // 0x3F is unassigned in upstream v3.0.0's ordered GB command stream.
+    // [3F,00] query, [3F,01] select GameShark, [3F,02] select stock.
+    // Response DATA: [3F,01,status,selected], where status 0=OK,
+    // 1=bad request, 2=GB mode not active, 3=PIO reconfiguration failed.
+    if (count && data[0] == 0x3F) {
+        // Diagnostic-only profile switch: 03=GS, 04=stock. 45 trace bytes.
+        // No Game Boy DATA, no IRQ handler, no persistent diagnostic mode.
+        if (count == 2 && (data[1] == 3 || data[1] == 4)) {
+            uint8_t trace_reply[49] = {0x3F, 0x02, 0, data[1]};
+            if (!g_link.active()) trace_reply[2] = 2;
+            else if (!gb_link_trace_gameshark_profile(data[1] == 3, trace_reply + 4))
+                trace_reply[2] = 3;
+            queueReply(trace_reply, sizeof(trace_reply));
+            return;
+        }
+        uint8_t status = 0;
+        if (count != 2 || data[1] > 2) status = 1;
+        else if (data[1] != 0) {
+            if (!g_link.active()) status = 2;
+            else if (!gb_link_set_gameshark_profile(data[1] == 1)) status = 3;
+        }
+        const uint8_t reply[4] = {
+            0x3F, 0x01, status, gb_link_gameshark_active() ? (uint8_t)1 : (uint8_t)0
+        };
+        queueReply(reply, sizeof(reply));
+        return;
+    }
+    // A normal upstream 0x33 'active' request restores stock timing,
+    // even when the link was already active (upstream would otherwise no-op).
+    if (count && data[0] == 0x33 && gb_link_gameshark_active())
+        gb_link_set_gameshark_profile(false);
     gbproto::Reply reply;
     switch (g_link.command(data, count, reply))
     {
