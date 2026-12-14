@@ -1,0 +1,100 @@
+name: Build GB-Link GameShark Experimental UF2
+
+# Deliberately manual only. Never runs on push or creates a release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile tracked firmware source for RP2040
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ZEPHYR_SDK_VERSION: "0.16.8"
+      UPSTREAM_COMMIT: "0ffbcd5a01847854231d15c221f1db46dc7f66e3"
+    steps:
+      - name: Checkout firmware source
+        uses: actions/checkout@v6
+        with:
+          path: gblink-firmware
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Record source commit
+        run: git -C gblink-firmware rev-parse HEAD > SOURCE_COMMIT.txt
+
+      - name: Install Zephyr host build dependencies
+        run: |
+          python -m pip install west
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache ninja-build gperf
+
+      - name: Initialize Zephyr workspace
+        run: |
+          west init -l gblink-firmware
+          west update
+          west zephyr-export
+
+      - name: Install official upstream Zephyr SDK version
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            -o "zephyr-sdk.tar.xz" \
+            "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          tar xf zephyr-sdk.tar.xz
+          cd "zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          ./setup.sh -t arm-zephyr-eabi -c
+
+      - name: Install Zephyr Python dependencies
+        run: python -m pip install -r zephyr/scripts/requirements.txt
+
+      - name: Compile experimental firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          west build -b rpi_pico gblink-firmware 2>&1 | tee phase100-build.log
+
+      - name: Verify UF2 and prepare safe build artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s build/zephyr/zephyr.uf2
+          cp build/zephyr/zephyr.uf2 gblink-v3.0.0-GAMESHARK-EXPERIMENTAL.uf2
+          sha256sum gblink-v3.0.0-GAMESHARK-EXPERIMENTAL.uf2 > gblink-v3.0.0-GAMESHARK-EXPERIMENTAL.sha256
+          cp gblink-firmware/GAMESHARK_EXPERIMENTAL_SOURCE_MANIFEST.json ./
+          printf '%s\n' 'EXPERIMENTAL -- TEST ON SPARE ADAPTER ONLY.' \
+            'Based on official v3.0.0; reports version 3.0.4 experimental.' \
+            'Do not use snapshot restore until USB-only and stock-function checks pass.' \
+            > BUILD_NOT_FLASHED.txt
+
+      - name: Upload successful build only
+        uses: actions/upload-artifact@v7
+        with:
+          name: GBLink-Phase109-v304-CLOCK-HANDOFF-UF2
+          if-no-files-found: error
+          path: |
+            gblink-v3.0.0-GAMESHARK-EXPERIMENTAL.uf2
+            gblink-v3.0.0-GAMESHARK-EXPERIMENTAL.sha256
+            GAMESHARK_EXPERIMENTAL_SOURCE_MANIFEST.json
+            BUILD_NOT_FLASHED.txt
+            phase100-build.log
+            SOURCE_COMMIT.txt
+
+      - name: Upload build log if unsuccessful
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: GBLink-v300-GameShark-BUILD-DIAGNOSTICS
+          if-no-files-found: ignore
+          path: |
+            phase100-build.log
+            SOURCE_COMMIT.txt
+            build/zephyr/.config
+            gblink-firmware/GAMESHARK_EXPERIMENTAL_SOURCE_MANIFEST.json

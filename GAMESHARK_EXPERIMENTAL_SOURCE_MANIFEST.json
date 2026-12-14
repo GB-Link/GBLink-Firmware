@@ -1,0 +1,20 @@
+{
+  "upstream": "GB-Link/GBLink-Firmware v3.0.0 (0ffbcd5a01847854231d15c221f1db46dc7f66e3)",
+  "build_version": "3.0.4 EXPERIMENTAL, NOT UPSTREAM",
+  "source_sha256": {
+    "src/firmware_version.hpp": "f0c412d5b69343e1bc462114ee1ff37a385b088dca1b246a1bac1d5cda3c767a",
+    "src/module/gb.cpp": "9a49011bb260b2ba195255c12aec083836855a01728a6247e87296280ea8a1e6",
+    "src/layers/link/gbLinkLayer.c": "f936e6d05d159cae8ac45503df202d27ff257c26fcc84a4f882bd51aff6209eb",
+    "src/layers/link/gbLinkLayer.h": "ea76933bcd5a47416297ce6b2ec5287c90a877f367f274c57e43aebafb78aeb7",
+    "src/sections/gbProtocol.hpp": "d2c88bca18bf3f06eeafa0e7bb0b1b73a44ac1a12f07490394fbfdd8012b7ce0",
+    "src/control.hpp": "55b48092e14379d1f333bc6047ae5cc618fb6b42f5ae7aee63a69a96e7228507"
+  },
+  "patched_sha256": {
+    "src/firmware_version.hpp": "ad17d914c294c080b3a909c2efa6ad766be98fcc81feb03f9cd2f8b24e6df8f5",
+    "src/module/gb.cpp": "ef207ee393dc9495de00837836ed6bcd196419c023e0478d5c84e296b182a227",
+    "src/layers/link/gbLinkLayer.c": "adca90111cdfab659a8347792fde480ce03f576602d63c653303741f2b9efd19",
+    "src/layers/link/gbLinkLayer.h": "63c72c44a3814a965601cf3d63015c480b58dbcce1d14149875367a9e9b83b57",
+    "src/sections/gbProtocol.hpp": "d2c88bca18bf3f06eeafa0e7bb0b1b73a44ac1a12f07490394fbfdd8012b7ce0",
+    "src/control.hpp": "d1f0b73367a48066ab5f37b8921eea85f8c3fefc3d07c1d3426cda9f663a109a"
+  }
+}

@@ -18,6 +18,16 @@ void gb_link_init(void);
  */
 void gb_link_deinit(void);
 
+// Experimental opt-in active-only GameShark profile. No link clocks generated.
+// Select/query from the GBModule worker thread, between host packets.
+bool gb_link_set_gameshark_profile(bool enable);
+bool gb_link_trace_gameshark_profile(bool enable, uint8_t *trace);
+bool gb_link_gameshark_active(void);
+uint32_t gb_link_gameshark_clock_hz(void);
+uint32_t gb_link_get_last_transfer_us(void);
+void gb_link_get_phase_capture(uint8_t* valid, uint8_t* tx, uint8_t* txpin,
+                               uint8_t* early, uint8_t* mid, uint8_t* late);
+
 /**
  * Perform a full-duplex SPI transfer.
  * For each byte, clocks tx out while reading rx in simultaneously.

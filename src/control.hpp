@@ -13,6 +13,7 @@
 #include "layers/packet/packetCommands/commands.hpp"
 #include "module/moduleInterface.hpp"
 #include "hardware.hpp"
+#include "layers/link/gbLinkLayer.h"
 #include "persist.hpp"
 #include "firmware_version.hpp"
 
@@ -204,6 +205,8 @@ private:
         ResetLedColors = 0x47,
         Reboot = 0x48,
         GetRfuIsrStats = 0x4c,
+        GetGsSyncProfile = 0x4e,
+        GetGsPhaseCapture = 0x4f,
     };
 
     void receiveCommand(std::span<const uint8_t> data)
@@ -284,6 +287,33 @@ private:
                 // Warm-reboot into the app so persisted settings apply now; no return.
                 Hardware::getInstance().reboot(); 
                 break;
+            case HardwareCommand::GetGsSyncProfile:
+            {
+                // USB-only diagnostic compatible with the verified V6 preflight.
+                // Off unless GameShark was explicitly selected this session.
+                const uint32_t hz = gb_link_gameshark_clock_hz();
+                const uint8_t resp[8] = {
+                    0x4e, 0x01, 0x05, 0x00,
+                    (uint8_t)hz, (uint8_t)(hz >> 8),
+                    (uint8_t)(hz >> 16), (uint8_t)(hz >> 24)
+                };
+                Transport::sendData(std::span<const uint8_t>(resp, sizeof(resp)));
+                break;
+            }
+            case HardwareCommand::GetGsPhaseCapture:
+            {
+                // NO clocks: last GS byte's 3-phase RX and TX-pad diagnostic.
+                uint8_t valid=0, tx=0, tap=0, early=0, mid=0, late=0;
+                gb_link_get_phase_capture(&valid, &tx, &tap, &early, &mid, &late);
+                const uint32_t us = gb_link_get_last_transfer_us();
+                const uint8_t resp[12] = {
+                    0x4f, 0x03, valid, tx, tap, early, mid, late,
+                    (uint8_t)us, (uint8_t)(us >> 8),
+                    (uint8_t)(us >> 16), (uint8_t)(us >> 24)
+                };
+                Transport::sendData(std::span<const uint8_t>(resp, sizeof(resp)));
+                break;
+            }
             case HardwareCommand::GetRfuIsrStats:
             {
                 // Transfer-path timing: whether replies are staged inside the
